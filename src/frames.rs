@@ -22,8 +22,10 @@
 //! number again: if it has moved on by two or more, the buffer may have been written over while it was copied,
 //! and the reader tries again. The writer never touches the buffer of the newest frame.
 //!
-//! When the core's picture outgrows the buffers, the file is made bigger and the capacity changed; a reader
-//! whose mapping is too small for the capacity maps the file again.
+//! The file is made once, with room for the largest picture any core is expected to draw (`MOST_PIXELS`), and is
+//! never resized while it's open: Windows won't change the size of a file that's mapped, by this program or by
+//! Limoniter. On Linux and macOS it's a sparse file; everywhere, only the part a picture fills is ever touched.
+//! A picture larger than that is refused, with an error, rather than drawn.
 
 use memmap2::MmapMut;
 use std::fs::{File, OpenOptions};
@@ -32,13 +34,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAGIC: &[u8; 8] = b"LIMRETRO";
 pub const VERSION: u32 = 1;
+
+/// The most pixels a picture can have: 2048 × 2048, more than any core Limoniter offers draws.
+pub const MOST_PIXELS: usize = 2048 * 2048;
 pub const HEADER: usize = 64;
 const CAPACITY_AT: usize = 12;
 const FRAME_AT: usize = 16;
 const SIZES_AT: usize = 24;
 
 pub struct FrameWriter {
-    file: File,
+    /// Kept open while the mapping lives, though it's only written through the mapping.
+    _file: File,
     map: MmapMut,
     capacity: usize,
     frame: u64,
@@ -55,7 +61,7 @@ impl FrameWriter {
         map[..8].copy_from_slice(MAGIC);
         map[8..12].copy_from_slice(&VERSION.to_le_bytes());
         map[CAPACITY_AT..CAPACITY_AT + 4].copy_from_slice(&(capacity as u32).to_le_bytes());
-        Ok(FrameWriter { file, map, capacity, frame: 0 })
+        Ok(FrameWriter { _file: file, map, capacity, frame: 0 })
     }
 
     /// The newest frame's number.
@@ -69,31 +75,12 @@ impl FrameWriter {
         unsafe { AtomicU64::from_ptr(self.map.as_ptr().add(FRAME_AT) as *mut u64) }
     }
 
-    /// Makes the buffers big enough for pictures of this many pixels, keeping the newest frame.
-    fn grow(&mut self, pixels: usize) -> std::io::Result<()> {
-        let capacity = (pixels * 4).next_multiple_of(64);
-        if capacity <= self.capacity {
-            return Ok(());
-        }
-        let old = self.capacity;
-        let newest = self.map[HEADER + old * (self.frame as usize % 2)..][..old].to_vec();
-        self.map.flush()?;
-        self.file.set_len((HEADER + capacity * 2) as u64)?;
-        // SAFETY: as in create.
-        self.map = unsafe { MmapMut::map_mut(&self.file)? };
-        let at = HEADER + capacity * (self.frame as usize % 2);
-        self.map[at..at + old].copy_from_slice(&newest);
-        self.map[CAPACITY_AT..CAPACITY_AT + 4].copy_from_slice(&(capacity as u32).to_le_bytes());
-        self.capacity = capacity;
-        Ok(())
-    }
-
     /// Writes a frame, the picture handed over by `fill`, which is given the buffer to fill with exactly
     /// width × height RGBA pixels.
     pub fn write(&mut self, width: usize, height: usize, fill: impl FnOnce(&mut [u8])) -> std::io::Result<()> {
         let bytes = width * height * 4;
         if bytes > self.capacity {
-            self.grow(width * height)?;
+            return Err(std::io::Error::other(format!("A picture of {width} × {height} is larger than the frame file has room for.")));
         }
         let next = self.frame + 1;
         let which = (next % 2) as usize;
@@ -161,20 +148,20 @@ mod tests {
         let mut writer = FrameWriter::create(&path, 4).unwrap();
         writer.write(2, 2, |buffer| buffer.copy_from_slice(&[1; 16])).unwrap();
         writer.write(3, 1, |buffer| buffer.copy_from_slice(&[2; 12])).unwrap();
-        // Bigger than the first capacity, so the file grows.
-        writer.write(5, 4, |buffer| buffer.copy_from_slice(&[3; 80])).unwrap();
+        // Bigger than the room made, so it's refused and the file is left as it was: never resized while open.
+        assert!(writer.write(5, 4, |buffer| buffer.copy_from_slice(&[3; 80])).is_err());
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], b"LIMRETRO");
         assert_eq!(u32_at(&bytes, 8), 1);
         let capacity = u32_at(&bytes, 12) as usize;
-        assert_eq!(capacity, 128);
+        assert_eq!(capacity, 64);
         assert_eq!(bytes.len(), 64 + capacity * 2);
-        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 3);
-        // Frame 3 is in buffer 1, 5 × 4; frame 2 in buffer 0, 3 × 1, kept across the growing.
-        assert_eq!((u32_at(&bytes, 32), u32_at(&bytes, 36)), (5, 4));
-        assert_eq!(&bytes[64 + capacity..64 + capacity + 80], &[3; 80]);
+        assert_eq!(u64::from_le_bytes(bytes[16..24].try_into().unwrap()), 2);
+        // Frame 2 is in buffer 0, 3 × 1; frame 1 in buffer 1, 2 × 2.
         assert_eq!((u32_at(&bytes, 24), u32_at(&bytes, 28)), (3, 1));
         assert_eq!(&bytes[64..64 + 12], &[2; 12]);
+        assert_eq!((u32_at(&bytes, 32), u32_at(&bytes, 36)), (2, 2));
+        assert_eq!(&bytes[64 + capacity..64 + capacity + 16], &[1; 16]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

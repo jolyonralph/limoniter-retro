@@ -936,7 +936,7 @@ fn main() {
         }
     };
     let mut out = protocol_output();
-    let writer = match frames::FrameWriter::create(&options.frames, 640 * 480) {
+    let writer = match frames::FrameWriter::create(&options.frames, frames::MOST_PIXELS) {
         Ok(writer) => writer,
         Err(error) => fail(&mut out, format!("The frame file {} couldn't be made: {error}", options.frames.display())),
     };
