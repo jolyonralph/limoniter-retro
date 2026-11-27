@@ -12,6 +12,7 @@
 //!   16-19 and 20-23 the mouse's x and y added up; the rest is left for the tests to write to.
 //! - Its state is all 64 KB of RAM.
 //! - It runs with no game too, and when given one, puts its first 16 bytes at RAM 0x100.
+//! - Its memory map has the RAM at addresses 0x10000 to 0x1FFFF.
 //!
 //! Part of limoniter-retro, GPL-3.0-or-later. The libretro types are written from libretro.h's documented ABI
 //! (MIT-licensed).
@@ -58,6 +59,24 @@ pub struct GameInfo {
     data: *const c_void,
     size: usize,
     meta: *const c_char,
+}
+
+#[repr(C)]
+struct MemoryDescriptor {
+    flags: u64,
+    ptr: *mut c_void,
+    offset: usize,
+    start: usize,
+    select: usize,
+    disconnect: usize,
+    len: usize,
+    addrspace: *const c_char,
+}
+
+#[repr(C)]
+struct MemoryMap {
+    descriptors: *const MemoryDescriptor,
+    num_descriptors: c_uint,
 }
 
 #[repr(C)]
@@ -182,6 +201,11 @@ pub unsafe extern "C" fn retro_load_game(game: *const GameInfo) -> bool {
     if !environment(10, &mut asked as *mut i32 as *mut c_void) {
         return false;
     }
+    // The memory map: the RAM at addresses 0x10000 to 0x1FFFF, as a machine might have it.
+    let ram = core().ram.as_mut_ptr();
+    let descriptors = [MemoryDescriptor { flags: 0, ptr: ram as *mut c_void, offset: 0, start: 0x10000, select: 0, disconnect: 0, len: RAM, addrspace: std::ptr::null() }];
+    let map = MemoryMap { descriptors: descriptors.as_ptr(), num_descriptors: 1 };
+    environment(36, &map as *const MemoryMap as *mut c_void);
     let mut core = core();
     core.format = format;
     if let Some(game) = game.as_ref() {

@@ -76,6 +76,7 @@ pub const ENV_GET_CORE_ASSETS_DIRECTORY: c_uint = 30;
 pub const ENV_GET_SAVE_DIRECTORY: c_uint = 31;
 pub const ENV_SET_SYSTEM_AV_INFO: c_uint = 32;
 pub const ENV_SET_CONTROLLER_INFO: c_uint = 35;
+pub const ENV_SET_MEMORY_MAPS: c_uint = 36;
 pub const ENV_SET_GEOMETRY: c_uint = 37;
 pub const ENV_GET_LANGUAGE: c_uint = 39;
 pub const ENV_SET_SUPPORT_ACHIEVEMENTS: c_uint = 42;
@@ -165,4 +166,25 @@ pub struct Message {
 #[repr(C)]
 pub struct LogCallback {
     pub log: *const c_void,
+}
+
+/// A memory descriptor's flag for memory that can't be written (ROM).
+pub const MEMDESC_CONST: u64 = 1;
+
+#[repr(C)]
+pub struct MemoryDescriptor {
+    pub flags: u64,
+    pub ptr: *mut c_void,
+    pub offset: usize,
+    pub start: usize,
+    pub select: usize,
+    pub disconnect: usize,
+    pub len: usize,
+    pub addrspace: *const c_char,
+}
+
+#[repr(C)]
+pub struct MemoryMap {
+    pub descriptors: *const MemoryDescriptor,
+    pub num_descriptors: c_uint,
 }

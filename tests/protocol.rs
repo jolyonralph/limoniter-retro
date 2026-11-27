@@ -127,7 +127,7 @@ fn the_whole_protocol_with_the_test_core() {
     assert_eq!(ready["loaded"], true);
     assert_eq!((ready["width"].as_u64(), ready["height"].as_u64()), (Some(160), Some(120)));
     assert_eq!(ready["fps"].as_f64(), Some(50.0));
-    assert_eq!(ready["regions"], json!([{"name": "system_ram", "size": 65536}]));
+    assert_eq!(ready["regions"], json!([{"name": "system_ram", "size": 65536}, {"name": "memory_map", "size": 0x20000}]));
     assert_eq!(ready["options"][0]["key"], "testcore_format");
     assert_eq!(ready["options"][0]["value"], "xrgb8888");
 
@@ -168,6 +168,12 @@ fn the_whole_protocol_with_the_test_core() {
     // Memory written is read back.
     assert_eq!(helper.ask(json!({"cmd": "write_memory", "region": "system_ram", "offset": 0x2000, "data": "cafe"}))["ok"], true);
     assert_eq!(helper.ram(0x2000, 2), [0xca, 0xfe]);
+    // The same memory through the memory map, at the machine's own addresses.
+    let mapped = helper.ask(json!({"cmd": "read_memory", "region": "memory_map", "offset": 0x12000, "length": 2}));
+    assert_eq!(mapped["data"], "cafe", "{mapped}");
+    assert_eq!(helper.ask(json!({"cmd": "write_memory", "region": "memory_map", "offset": 0x12002, "data": "beef"}))["ok"], true);
+    assert_eq!(helper.ram(0x2002, 2), [0xbe, 0xef]);
+    assert_eq!(helper.ask(json!({"cmd": "write_memory", "region": "memory_map", "offset": 0x100, "data": "00"}))["ok"], false);
     let past = helper.ask(json!({"cmd": "write_memory", "region": "system_ram", "offset": 65535, "data": "0102"}));
     assert_eq!(past["ok"], false);
     assert_eq!(helper.ask(json!({"cmd": "read_memory", "region": "video_ram", "offset": 0, "length": 1}))["ok"], false);

@@ -42,6 +42,20 @@ const MOST_READ: usize = 1 << 20;
 /// How many key codes are kept track of (libretro's go up to about 330).
 const KEYS: usize = 1024;
 
+/// A piece of the machine's memory, as the core's memory map describes it: where it is in the core (as a number,
+/// so the shared state can be sent between threads), where it is in the machine's address space, how long it
+/// is, and whether it can be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapPiece {
+    at: usize,
+    start: usize,
+    len: usize,
+    constant: bool,
+}
+
+/// The name of the region made from the core's memory map: the machine's memory by its own addresses.
+const MEMORY_MAP: &str = "memory_map";
+
 /// One of the core's options: its key, what it's called, the values it can have, and the one it has.
 struct CoreOption {
     key: String,
@@ -75,6 +89,7 @@ struct Shared {
     descriptors: Vec<Value>,
     shutdown: bool,
     messages: Vec<String>,
+    memory_map: Vec<MapPiece>,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -236,6 +251,19 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             state.av_changed = true;
             true
         }
+        lr::ENV_SET_MEMORY_MAPS => {
+            let Some(map) = (data as *const lr::MemoryMap).as_ref() else { return false };
+            state.memory_map.clear();
+            for n in 0..map.num_descriptors as usize {
+                let descriptor = &*map.descriptors.add(n);
+                // Only plain pieces, at one place each: one mirrored by its select bits has no length of its own.
+                if descriptor.ptr.is_null() || descriptor.len == 0 {
+                    continue;
+                }
+                state.memory_map.push(MapPiece { at: descriptor.ptr as usize + descriptor.offset, start: descriptor.start, len: descriptor.len, constant: descriptor.flags & lr::MEMDESC_CONST != 0 });
+            }
+            true
+        }
         lr::ENV_SET_GEOMETRY => {
             let Some(geometry) = (data as *const lr::GameGeometry).as_ref() else { return false };
             state.av.geometry = *geometry;
@@ -265,7 +293,12 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             *(data as *mut c_uint) = 0;
             true
         }
-        _ => false,
+        _ => {
+            if std::env::var_os("LIMONITER_RETRO_TRACE").is_some() {
+                eprintln!("limoniter-retro: the core asked for environment call {cmd}, which isn't supported");
+            }
+            false
+        }
     }
 }
 
@@ -442,6 +475,45 @@ impl Core {
     }
 }
 
+/// The piece of the memory map an address is in.
+fn piece_at(pieces: &[MapPiece], address: usize) -> Option<&MapPiece> {
+    pieces.iter().find(|piece| (piece.start..piece.start + piece.len).contains(&address))
+}
+
+/// Memory by the machine's addresses, through the core's memory map; addresses in no piece read as 0.
+fn read_mapped(pieces: &[MapPiece], offset: usize, length: usize) -> Option<Vec<u8>> {
+    let end = pieces.iter().map(|piece| piece.start + piece.len).max()?;
+    if offset >= end {
+        return None;
+    }
+    Some(
+        (offset..(offset + length).min(end))
+            .map(|address| {
+                // SAFETY: the core said its memory is there, for as long as the game is loaded.
+                piece_at(pieces, address).map_or(0, |piece| unsafe { *((piece.at + address - piece.start) as *const u8) })
+            })
+            .collect(),
+    )
+}
+
+/// Writes memory by the machine's addresses, through the core's memory map: never into ROM or where there's nothing.
+fn write_mapped(pieces: &[MapPiece], offset: usize, bytes: &[u8]) -> Result<(), String> {
+    for address in offset..offset + bytes.len() {
+        match piece_at(pieces, address) {
+            Some(piece) if !piece.constant => {}
+            Some(_) => return Err(format!("{address:#x} is ROM, which can't be written.")),
+            None => return Err(format!("There's no memory at {address:#x}.")),
+        }
+    }
+    for (n, byte) in bytes.iter().enumerate() {
+        if let Some(piece) = piece_at(pieces, offset + n) {
+            // SAFETY: as in read_mapped, and checked above to be writable.
+            unsafe { *((piece.at + offset + n - piece.start) as *mut u8) = *byte };
+        }
+    }
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -561,7 +633,12 @@ impl Frontend {
         if !self.loaded {
             return json!([]);
         }
-        Value::Array(self.core.regions().into_iter().map(|(name, _, size)| json!({"name": name, "size": size})).collect())
+        let mut regions: Vec<Value> = self.core.regions().into_iter().map(|(name, _, size)| json!({"name": name, "size": size})).collect();
+        let mapped = with(|state| state.memory_map.iter().map(|piece| piece.start + piece.len).max());
+        if let Some(size) = mapped {
+            regions.push(json!({"name": MEMORY_MAP, "size": size}));
+        }
+        Value::Array(regions)
     }
 
     fn options(&self) -> Value {
@@ -593,6 +670,8 @@ impl Frontend {
     }
 
     fn unload(&mut self) {
+        // The memory map goes with the game: the core gives a new one with the next.
+        with(|state| state.memory_map.clear());
         if self.loaded {
             unsafe { (self.core.unload_game)() };
             self.loaded = false;
@@ -773,6 +852,20 @@ impl Frontend {
                 }
                 Ok(ok)
             }
+            "read_memory" if command["region"] == MEMORY_MAP => {
+                let offset = number("offset")? as usize;
+                let length = (number("length")? as usize).min(MOST_READ);
+                let pieces = with(|state| state.memory_map.clone());
+                let bytes = read_mapped(&pieces, offset, length).ok_or("The core has no memory map, or that's past its end.")?;
+                Ok(json!({"offset": offset, "data": hex(&bytes)}))
+            }
+            "write_memory" if command["region"] == MEMORY_MAP => {
+                let offset = number("offset")? as usize;
+                let bytes = unhex(string("data")?)?;
+                let pieces = with(|state| state.memory_map.clone());
+                write_mapped(&pieces, offset, &bytes)?;
+                Ok(ok)
+            }
             "read_memory" => {
                 if !self.loaded {
                     return Err("There's nothing loaded, so there's no memory to read.".into());
@@ -871,6 +964,7 @@ fn main() {
         descriptors: Vec::new(),
         shutdown: false,
         messages: Vec::new(),
+        memory_map: Vec::new(),
     });
     let core = match Core::open(&options.core) {
         Ok(core) => core,
@@ -953,6 +1047,21 @@ mod tests {
         assert_eq!(option.description, "Model");
         assert_eq!(option.values, ["Spectrum 48K", "Spectrum 128K"]);
         assert_eq!(option.value.to_str().unwrap(), "Spectrum 48K");
+    }
+
+    #[test]
+    fn memory_is_reached_through_the_memory_map() {
+        let mut rom = [1u8, 2, 3, 4];
+        let mut ram = [0u8; 4];
+        let pieces = [MapPiece { at: rom.as_mut_ptr() as usize, start: 0, len: 4, constant: true }, MapPiece { at: ram.as_mut_ptr() as usize, start: 8, len: 4, constant: false }];
+        assert_eq!(read_mapped(&pieces, 2, 8).unwrap(), [3, 4, 0, 0, 0, 0, 0, 0]);
+        write_mapped(&pieces, 9, &[7, 8]).unwrap();
+        assert_eq!(ram, [0, 7, 8, 0]);
+        assert!(write_mapped(&pieces, 0, &[9]).is_err(), "ROM isn't written");
+        assert!(write_mapped(&pieces, 5, &[9]).is_err(), "nor nothing");
+        assert_eq!(rom, [1, 2, 3, 4]);
+        assert!(read_mapped(&pieces, 12, 1).is_none());
+        assert!(read_mapped(&[], 0, 1).is_none());
     }
 
     #[test]
