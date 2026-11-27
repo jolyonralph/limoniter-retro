@@ -17,6 +17,11 @@ fn test_core() -> PathBuf {
     if release {
         build.arg("--release");
     }
+    // Built with --target (as the release workflow builds), the helper is in target/<target>/<profile>, and the
+    // test core has to be built for the same target to land beside it.
+    if let Some(target) = profile_dir.parent().and_then(|dir| dir.file_name()).filter(|name| *name != "target") {
+        build.arg("--target").arg(target);
+    }
     assert!(build.status().unwrap().success(), "the test core didn't build");
     let name = format!("{}limoniter_retro_testcore{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     profile_dir.join(name)
