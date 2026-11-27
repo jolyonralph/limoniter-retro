@@ -1,0 +1,61 @@
+# Builds limoniter-retro for each system Limoniter runs on when a version is tagged (v0.1.0 and so on), and
+# attaches a zip for each to the tag's release. Limoniter's Get an emulator looks for these names:
+#   limoniter-retro-windows-x64.zip, limoniter-retro-macos-arm64.zip, limoniter-retro-macos-x64.zip,
+#   limoniter-retro-linux-x64.zip
+# each holding the one program (limoniter-retro, or limoniter-retro.exe on Windows) and its LICENCE.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: windows-x64
+            exe: limoniter-retro.exe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            name: macos-arm64
+            exe: limoniter-retro
+          - os: macos-14
+            target: x86_64-apple-darwin
+            name: macos-x64
+            exe: limoniter-retro
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+            exe: limoniter-retro
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Sound library (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Test
+        # The tests run the helper with the test core, so they can only run where the build runs.
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --release --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} --bin limoniter-retro
+      - name: Zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.exe }},LICENSE,README.md -DestinationPath limoniter-retro-${{ matrix.name }}.zip
+      - name: Zip (macOS and Linux)
+        if: runner.os != 'Windows'
+        run: zip -j limoniter-retro-${{ matrix.name }}.zip target/${{ matrix.target }}/release/${{ matrix.exe }} LICENSE README.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: limoniter-retro-${{ matrix.name }}.zip

@@ -1,0 +1,28 @@
+[package]
+name = "limoniter-retro"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Runs a libretro core with no window of its own, for Limoniter to show inside its own window."
+repository = "https://github.com/jolyonralph/limoniter-retro"
+readme = "README.md"
+
+[dependencies]
+libloading = "0.8"
+memmap2 = "0.9"
+cpal = "0.18"
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[workspace]
+members = ["testcore"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

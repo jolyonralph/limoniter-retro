@@ -1,0 +1,10 @@
+[package]
+name = "limoniter-retro-testcore"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "A tiny libretro core that draws a pattern, for testing limoniter-retro without a real emulator."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
