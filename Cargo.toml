@@ -1,6 +1,6 @@
 [package]
 name = "limoniter-retro"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Runs a libretro core with no window of its own, for Limoniter to show inside its own window."

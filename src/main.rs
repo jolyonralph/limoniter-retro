@@ -79,6 +79,7 @@ struct Shared {
     mouse_buttons: u8,
     samples: Vec<i16>,
     keyboard: Option<lr::KeyboardEventFn>,
+    frame_time: Option<lr::FrameTimeFn>,
     options: Vec<CoreOption>,
     overrides: Vec<(String, CString)>,
     options_updated: bool,
@@ -190,6 +191,11 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
         lr::ENV_SET_KEYBOARD_CALLBACK => {
             let Some(callback) = (data as *const lr::KeyboardCallback).as_ref() else { return false };
             state.keyboard = callback.callback;
+            true
+        }
+        lr::ENV_SET_FRAME_TIME_CALLBACK => {
+            let Some(callback) = (data as *const lr::FrameTimeCallback).as_ref() else { return false };
+            state.frame_time = callback.callback;
             true
         }
         lr::ENV_SET_VARIABLES => {
@@ -718,6 +724,13 @@ impl Frontend {
     }
 
     fn run_frame(&mut self) {
+        // A core that asks how long each frame is runs its machine for just that: ep128emu's stands still without it.
+        // It's always a whole frame, as a frame here is, however late or early it's run.
+        let (frame_time, fps) = with(|state| (state.frame_time, state.av.timing.fps));
+        if let Some(callback) = frame_time {
+            let fps = if fps > 0.0 { fps } else { 60.0 };
+            unsafe { callback((1_000_000.0 / fps).round() as i64) };
+        }
         unsafe { (self.core.run)() };
         let (samples, messages, error, shutdown) = with(|state| (std::mem::take(&mut state.samples), std::mem::take(&mut state.messages), state.frame_error.take(), state.shutdown));
         self.audio.push(&samples);
@@ -954,6 +967,7 @@ fn main() {
         mouse_buttons: 0,
         samples: Vec::new(),
         keyboard: None,
+        frame_time: None,
         options: Vec::new(),
         overrides: options.overrides.iter().map(|(key, value)| (key.clone(), CString::new(value.as_str()).unwrap_or_default())).collect(),
         options_updated: false,
@@ -981,6 +995,7 @@ fn main() {
     let mut ready = frontend.describe();
     ready["event"] = json!("ready");
     ready["protocol"] = json!(PROTOCOL);
+    ready["helper"] = json!(env!("CARGO_PKG_VERSION"));
     ready["core"] = json!(frontend.core.name);
     ready["version"] = json!(frontend.core.version);
     ready["extensions"] = json!(frontend.core.extensions);

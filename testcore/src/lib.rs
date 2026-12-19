@@ -9,7 +9,8 @@
 //!   loaded.
 //! - System RAM: bytes 0-7 the frame count (little-endian), 8-9 the last key code pressed (through the keyboard
 //!   callback), 10-11 port 0's buttons, 12-13 the last character typed, 14 the number of input polls (wrapping),
-//!   16-19 and 20-23 the mouse's x and y added up; the rest is left for the tests to write to.
+//!   16-19 and 20-23 the mouse's x and y added up, 24-31 the microseconds it's been told have passed, added up (the
+//!   frame time callback); the rest is left for the tests to write to.
 //! - Its state is all 64 KB of RAM.
 //! - It runs with no game too, and when given one, puts its first 16 bytes at RAM 0x100.
 //! - Its memory map has the RAM at addresses 0x10000 to 0x1FFFF.
@@ -151,6 +152,19 @@ pub unsafe extern "C" fn retro_set_input_state(callback: InputState) {
     core().input = Some(callback);
 }
 
+/// The libretro.h struct: the function, then how long a frame is when nobody's measuring.
+#[repr(C)]
+struct FrameTime {
+    callback: Option<unsafe extern "C" fn(i64)>,
+    reference: i64,
+}
+
+unsafe extern "C" fn frame_time(microseconds: i64) {
+    let mut core = core();
+    let total = i64::from_le_bytes(core.ram[24..32].try_into().unwrap()) + microseconds;
+    core.ram[24..32].copy_from_slice(&total.to_le_bytes());
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn retro_init() {
     core().ram = vec![0; RAM];
@@ -159,6 +173,8 @@ pub unsafe extern "C" fn retro_init() {
     if let Some(environment) = environment {
         let mut holder = Some(callback);
         environment(12, &mut holder as *mut Option<KeyboardEvent> as *mut c_void);
+        let mut time = FrameTime { callback: Some(frame_time), reference: 20_000 };
+        environment(21, &mut time as *mut FrameTime as *mut c_void);
     }
 }
 

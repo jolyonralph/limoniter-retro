@@ -129,6 +129,7 @@ fn the_whole_protocol_with_the_test_core() {
     assert_eq!(ready["event"], "ready", "{ready}");
     assert_eq!(ready["core"], "Test core");
     assert_eq!(ready["version"], "1.0");
+    assert_eq!(ready["helper"], env!("CARGO_PKG_VERSION"));
     assert_eq!(ready["loaded"], true);
     assert_eq!((ready["width"].as_u64(), ready["height"].as_u64()), (Some(160), Some(120)));
     assert_eq!(ready["fps"].as_f64(), Some(50.0));
@@ -169,6 +170,9 @@ fn the_whole_protocol_with_the_test_core() {
     assert_eq!(helper.frame().0, paused);
     let stepped = helper.ask(json!({"cmd": "step", "frames": 3}));
     assert_eq!(stepped["frame"].as_u64(), Some(paused + 3));
+    // The core has been told of a fiftieth of a second for each frame it's run.
+    let number = |bytes: Vec<u8>| u64::from_le_bytes(bytes.try_into().unwrap());
+    assert_eq!(number(helper.ram(24, 8)), number(helper.ram(0, 8)) * 20_000);
 
     // Memory written is read back.
     assert_eq!(helper.ask(json!({"cmd": "write_memory", "region": "system_ram", "offset": 0x2000, "data": "cafe"}))["ok"], true);

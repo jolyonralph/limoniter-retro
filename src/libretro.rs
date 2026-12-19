@@ -70,6 +70,7 @@ pub const ENV_SET_VARIABLES: c_uint = 16;
 pub const ENV_GET_VARIABLE_UPDATE: c_uint = 17;
 pub const ENV_SET_SUPPORT_NO_GAME: c_uint = 18;
 pub const ENV_GET_LIBRETRO_PATH: c_uint = 19;
+pub const ENV_SET_FRAME_TIME_CALLBACK: c_uint = 21;
 pub const ENV_GET_INPUT_DEVICE_CAPABILITIES: c_uint = 24;
 pub const ENV_GET_LOG_INTERFACE: c_uint = 27;
 pub const ENV_GET_CORE_ASSETS_DIRECTORY: c_uint = 30;
@@ -148,6 +149,15 @@ pub struct InputDescriptor {
     pub index: c_uint,
     pub id: c_uint,
     pub description: *const c_char,
+}
+
+/// Told before each frame how many microseconds have passed.
+pub type FrameTimeFn = unsafe extern "C" fn(microseconds: i64);
+
+#[repr(C)]
+pub struct FrameTimeCallback {
+    pub callback: Option<FrameTimeFn>,
+    pub reference: i64,
 }
 
 #[repr(C)]
