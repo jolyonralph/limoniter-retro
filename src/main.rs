@@ -17,15 +17,22 @@
 //!   `{"cmd":"option","key":…,"value":…}`, `options`, `{"cmd":"mute","on":true}`,
 //!   `{"cmd":"save_state","path":…}`, `{"cmd":"load_state","path":…}`, `regions`,
 //!   `{"cmd":"read_memory","region":"system_ram","offset":o,"length":n}` (answered with `data` in hex),
-//!   `{"cmd":"write_memory","region":…,"offset":o,"data":hex}`, `quit`.
+//!   `{"cmd":"write_memory","region":…,"offset":o,"data":hex}`, `quit`,
+//!   and since 0.1.3 `{"cmd":"pads","on":true}` (game controllers read and told of, as pads.rs says; answered with
+//!   the pads there now, each as a `pad` event) and `fake_pad` (for tests, see pads.rs).
 //! - On stdout: `{"event":"ready",…}` once the core is going (its name, version, the machine's geometry and fps,
 //!   memory regions, options), a reply to every command `{"id":…,"ok":true,…}` or `{"id":…,"ok":false,"error":…}`,
 //!   and events: `geometry` when the picture's size changes, `message` for the core's messages, `shutdown`.
 //! - On stderr: the core's log, and the helper's own.
+//!
+//! `limoniter-retro --pads-only` runs no core: it only reads game controllers, for Limoniter's own built-in
+//! machines. Its ready event says `"pads_only":true`, it takes `pads`, `fake_pad` and `quit`, and it sends the pad
+//! events from the start.
 
 mod audio;
 mod frames;
 mod libretro;
+mod pads;
 
 use libretro as lr;
 use serde_json::{json, Value};
@@ -548,10 +555,11 @@ struct Options {
     game: Option<PathBuf>,
     overrides: Vec<(String, String)>,
     silent: bool,
+    pads_only: bool,
 }
 
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Options, String> {
-    let (mut core, mut frames, mut system, mut saves, mut game, mut overrides, mut silent) = (None, None, None, None, None, Vec::new(), false);
+    let (mut core, mut frames, mut system, mut saves, mut game, mut overrides, mut silent, mut pads_only) = (None, None, None, None, None, Vec::new(), false, false);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("{argument} needs a value after it."));
         match argument.as_str() {
@@ -566,21 +574,25 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
                 overrides.push((key.to_string(), value.to_string()));
             }
             "--silent" => silent = true,
+            "--pads-only" => pads_only = true,
             "--version" => {
                 eprintln!("limoniter-retro {} (protocol {PROTOCOL})", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                eprintln!("limoniter-retro --core CORE --frames FILE [--system DIR] [--saves DIR] [--game FILE] [--option KEY=VALUE]... [--silent]\nRuns a libretro core with no window, for Limoniter. It's controlled by JSON lines on stdin.");
+                eprintln!("limoniter-retro --core CORE --frames FILE [--system DIR] [--saves DIR] [--game FILE] [--option KEY=VALUE]... [--silent]\nlimoniter-retro --pads-only\nRuns a libretro core with no window, for Limoniter, or only reads game controllers. It's controlled by JSON lines on stdin.");
                 std::process::exit(0);
             }
             other => return Err(format!("{other} isn't something limoniter-retro understands.")),
         }
     }
+    if pads_only {
+        return Ok(Options { core: PathBuf::new(), frames: PathBuf::new(), system: PathBuf::new(), saves: PathBuf::new(), game: None, overrides, silent, pads_only });
+    }
     let core = core.ok_or("Which core to run is given with --core.")?;
     let frames = frames.ok_or("The frame file is given with --frames.")?;
     let beside = frames.parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(Options { system: system.unwrap_or_else(|| beside.clone()), saves: saves.unwrap_or(beside), core, frames, game, overrides, silent })
+    Ok(Options { system: system.unwrap_or_else(|| beside.clone()), saves: saves.unwrap_or(beside), core, frames, game, overrides, silent, pads_only })
 }
 
 /// Where the protocol's answers go: stdout, kept for them alone. On Unix-like systems whatever the core prints
@@ -608,14 +620,22 @@ struct Frontend {
     game_data: Option<Vec<u8>>,
     paused: bool,
     quit: bool,
+    /// The game controllers, once Limoniter has asked for them.
+    pads: Option<pads::Pads>,
 }
 
 impl Frontend {
     fn send(&mut self, value: Value) {
-        let mut line = value.to_string();
-        line.push('\n');
-        // If Limoniter has gone, there's no one to tell.
-        let _ = self.out.write_all(line.as_bytes()).and_then(|()| self.out.flush());
+        send(&mut self.out, value);
+    }
+
+    /// Tells Limoniter what the pads have done, if they're being read.
+    fn poll_pads(&mut self) {
+        if let Some(pads) = self.pads.as_mut() {
+            for event in pads.poll() {
+                send(&mut self.out, event);
+            }
+        }
     }
 
     fn geometry(&self) -> Value {
@@ -906,6 +926,7 @@ impl Frontend {
                 self.quit = true;
                 Ok(ok)
             }
+            "pads" | "fake_pad" => pads_command(&mut self.pads, command),
             other => Err(format!("\"{other}\" isn't a command limoniter-retro knows.")),
         }
     }
@@ -933,6 +954,80 @@ impl Frontend {
     }
 }
 
+/// Writes one line of the protocol. If Limoniter has gone, there's no one to tell.
+fn send(out: &mut Box<dyn Write + Send>, value: Value) {
+    let mut line = value.to_string();
+    line.push('\n');
+    let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+}
+
+/// The commands about pads, the same with a core or without: `pads` switches reading them on or off (answered with
+/// those there now), and `fake_pad` moves a pad that isn't there.
+fn pads_command(pads: &mut Option<pads::Pads>, command: &Value) -> Result<Value, String> {
+    if command["cmd"] == "fake_pad" {
+        pads.as_mut().ok_or("Pads aren't being read: send pads first.")?.fake(command)?;
+        return Ok(json!({}));
+    }
+    if command["on"].as_bool() == Some(false) {
+        *pads = None;
+        return Ok(json!({"pads": []}));
+    }
+    let pads = pads.get_or_insert_with(pads::Pads::open);
+    // Those already there are told of in the reply (what they were doing meanwhile isn't); any found later come as
+    // events.
+    pads.poll();
+    Ok(json!({"pads": pads.describe(), "source": pads.source_name(), "problem": pads.problem}))
+}
+
+/// Only the pads, with no core: for Limoniter's built-in machines.
+fn pads_only(mut out: Box<dyn Write + Send>) {
+    let mut pads = Some(pads::Pads::open());
+    let (source, problem) = pads.as_ref().map(|p| (p.source_name(), p.problem.clone())).unwrap_or_default();
+    send(&mut out, json!({"event": "ready", "protocol": PROTOCOL, "helper": env!("CARGO_PKG_VERSION"), "pads_only": true, "source": source, "problem": problem}));
+    let (sender, commands) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        if let Some(pads) = pads.as_mut() {
+            for event in pads.poll() {
+                send(&mut out, event);
+            }
+        }
+        match commands.recv_timeout(Duration::from_millis(8)) {
+            Ok(line) if line.trim().is_empty() => {}
+            Ok(line) => {
+                let command = serde_json::from_str::<Value>(&line).map_err(|error| format!("That command isn't JSON: {error}"));
+                let id = command.as_ref().ok().and_then(|c| c.get("id").cloned()).unwrap_or(Value::Null);
+                let result = command.and_then(|command| match command["cmd"].as_str() {
+                    Some("quit") => Err(String::new()),
+                    Some("pads" | "fake_pad") => pads_command(&mut pads, &command),
+                    _ => Err("Only pads, fake_pad and quit are known with --pads-only.".into()),
+                });
+                match result {
+                    Err(error) if error.is_empty() => {
+                        send(&mut out, json!({"id": id, "ok": true}));
+                        return;
+                    }
+                    Ok(mut value) => {
+                        value["ok"] = json!(true);
+                        value["id"] = id;
+                        send(&mut out, value);
+                    }
+                    Err(error) => send(&mut out, json!({"id": id, "ok": false, "error": error})),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 fn fail(out: &mut Box<dyn Write + Send>, error: String) -> ! {
     eprintln!("limoniter-retro: {error}");
     let _ = writeln!(out, "{}", json!({"event": "error", "error": error}));
@@ -949,6 +1044,10 @@ fn main() {
         }
     };
     let mut out = protocol_output();
+    if options.pads_only {
+        pads_only(out);
+        return;
+    }
     let writer = match frames::FrameWriter::create(&options.frames, frames::MOST_PIXELS) {
         Ok(writer) => writer,
         Err(error) => fail(&mut out, format!("The frame file {} couldn't be made: {error}", options.frames.display())),
@@ -984,7 +1083,7 @@ fn main() {
         Ok(core) => core,
         Err(error) => fail(&mut out, error),
     };
-    let mut frontend = Frontend { audio: audio::Audio::open(44100.0, options.silent), core, out, loaded: false, game_data: None, paused: false, quit: false };
+    let mut frontend = Frontend { audio: audio::Audio::open(44100.0, options.silent), core, out, loaded: false, game_data: None, paused: false, quit: false, pads: None };
     let load_error = match &options.game {
         Some(game) => frontend.load(game).err(),
         None => {
@@ -1020,6 +1119,7 @@ fn main() {
     let mut deadline = Instant::now();
     while !frontend.quit {
         let running = frontend.loaded && !frontend.paused;
+        frontend.poll_pads();
         let now = Instant::now();
         if running && now >= deadline {
             frontend.run_frame();
@@ -1036,7 +1136,11 @@ fn main() {
             }
             continue;
         }
-        let wait = if running { deadline - now } else { Duration::from_millis(100) };
+        let mut wait = if running { deadline - now } else { Duration::from_millis(100) };
+        // Pads are read often enough that a button pressed between frames isn't late.
+        if frontend.pads.is_some() {
+            wait = wait.min(Duration::from_millis(8));
+        }
         match commands.recv_timeout(wait) {
             Ok(line) => {
                 frontend.line(&line);

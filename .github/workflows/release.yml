@@ -40,9 +40,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Sound library (Linux)
+      - name: Sound and device libraries (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
       - name: Test
         # The tests run the helper with the test core, so they can only run where the build runs.
         if: matrix.target != 'x86_64-apple-darwin'

@@ -38,13 +38,19 @@ struct Helper {
 impl Helper {
     fn start(dir: &Path, extra: &[&str]) -> Helper {
         let frames = dir.join("frames");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_limoniter-retro"))
-            .arg("--core")
-            .arg(test_core())
-            .arg("--frames")
-            .arg(&frames)
-            .arg("--silent")
-            .args(extra)
+        let mut arguments = vec!["--core".to_string(), test_core().display().to_string(), "--frames".to_string(), frames.display().to_string(), "--silent".to_string()];
+        arguments.extend(extra.iter().map(|a| a.to_string()));
+        Helper::spawn(&arguments, frames, false)
+    }
+
+    /// Starts the helper with these arguments, with its pads fake ones if asked.
+    fn spawn(arguments: &[String], frames: PathBuf, fake_pads: bool) -> Helper {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_limoniter-retro"));
+        if fake_pads {
+            command.env("LIMONITER_RETRO_FAKE_PADS", "1");
+        }
+        let mut child = command
+            .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -260,5 +266,63 @@ fn a_core_that_isnt_there_is_said_plainly() {
     let line: Value = serde_json::from_slice(output.stdout.split(|b| *b == b'\n').next().unwrap()).unwrap();
     assert_eq!(line["event"], "error");
     assert!(line["error"].as_str().unwrap().contains("couldn't be loaded"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The next event of this kind, passing over others (replies, and pad events not asked for).
+fn next_event(helper: &Helper, event: &str) -> Value {
+    loop {
+        let value = helper.next();
+        if value["event"] == event {
+            return value;
+        }
+    }
+}
+
+#[test]
+fn pads_only_reads_fake_pads_and_tells_of_every_change() {
+    let mut helper = Helper::spawn(&["--pads-only".to_string()], PathBuf::new(), true);
+    let ready = helper.next();
+    assert_eq!(ready["event"], "ready", "{ready}");
+    assert_eq!(ready["pads_only"], true);
+    assert_eq!(ready["source"], "fake");
+    assert_eq!(ready["helper"], env!("CARGO_PKG_VERSION"));
+    let reply = helper.ask(json!({"cmd": "fake_pad", "pad": 0, "name": "USB Gamepad", "buttons": 12, "axes": 4, "hats": 1}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let pad = next_event(&helper, "pad");
+    assert_eq!(pad, json!({"event": "pad", "pad": 0, "name": "USB Gamepad", "buttons": 12, "axes": 4, "hats": 1}));
+    helper.ask(json!({"cmd": "fake_pad", "pad": 0, "button": 9, "down": true}));
+    assert_eq!(next_event(&helper, "pad_button"), json!({"event": "pad_button", "pad": 0, "button": 9, "down": true}));
+    helper.ask(json!({"cmd": "fake_pad", "pad": 0, "axis": 2, "value": 0.25}));
+    assert_eq!(next_event(&helper, "pad_axis"), json!({"event": "pad_axis", "pad": 0, "axis": 2, "value": 0.25}));
+    helper.ask(json!({"cmd": "fake_pad", "pad": 0, "hat": 0, "x": 1, "y": 1}));
+    assert_eq!(next_event(&helper, "pad_hat"), json!({"event": "pad_hat", "pad": 0, "hat": 0, "x": 1, "y": 1}));
+    let reply = helper.ask(json!({"cmd": "pads"}));
+    assert_eq!(reply["pads"], json!([pad]));
+    let reply = helper.ask(json!({"cmd": "load", "path": "x"}));
+    assert_eq!(reply["ok"], false, "there's no core to load into");
+    helper.ask(json!({"cmd": "fake_pad", "pad": 0, "gone": true}));
+    assert_eq!(next_event(&helper, "pad_gone"), json!({"event": "pad_gone", "pad": 0}));
+    helper.ask(json!({"cmd": "quit"}));
+    assert!(helper.child.wait().unwrap().success());
+}
+
+#[test]
+fn a_core_running_reads_pads_once_asked() {
+    let dir = scratch("pads");
+    let frames = dir.join("frames");
+    let arguments: Vec<String> = ["--core".to_string(), test_core().display().to_string(), "--frames".to_string(), frames.display().to_string(), "--silent".to_string()].into();
+    let mut helper = Helper::spawn(&arguments, frames, true);
+    assert_eq!(helper.next()["event"], "ready");
+    let reply = helper.ask(json!({"cmd": "fake_pad", "pad": 0, "name": "Pad", "buttons": 2}));
+    assert_eq!(reply["ok"], false, "pads aren't read until asked: {reply}");
+    let reply = helper.ask(json!({"cmd": "pads", "on": true}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["pads"], json!([]));
+    helper.ask(json!({"cmd": "fake_pad", "pad": 0, "name": "Pad", "buttons": 2}));
+    assert_eq!(next_event(&helper, "pad")["buttons"], 2);
+    helper.ask(json!({"cmd": "fake_pad", "pad": 0, "button": 1, "down": true}));
+    assert_eq!(next_event(&helper, "pad_button")["button"], 1);
+    helper.ask(json!({"cmd": "quit"}));
     std::fs::remove_dir_all(&dir).ok();
 }
