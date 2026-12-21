@@ -12,7 +12,9 @@ libloading = "0.8"
 memmap2 = "0.9"
 cpal = "0.18"
 serde_json = "1"
-# Game controllers: evdev on Linux, Windows.Gaming.Input on Windows, IOKit on macOS. MIT or Apache-2.0.
+
+# Game controllers: evdev on Linux and the BSDs, IOKit on macOS (Windows uses WinMM itself). MIT or Apache-2.0.
+[target.'cfg(not(windows))'.dependencies]
 gilrs-core = "0.6"
 
 [target.'cfg(unix)'.dependencies]

@@ -3,6 +3,10 @@
 //! (d-pads that report as a hat switch) are numbered in the order the system gives them, which on Windows is the
 //! order joy.cpl shows, and Limoniter has the person press each to say what it's for.
 //!
+//! On Windows they're read through WinMM's joystick functions, which see every DirectInput and HID pad (XInput ones
+//! too) and, unlike Windows.Gaming.Input, go on reading while another program's window is in front: the helper
+//! never has a window of its own, so Windows.Gaming.Input would give it nothing.
+//!
 //! The events (each pad numbered from 0 by when it was first seen, kept while it's unplugged and plugged back in):
 //! - `{"event":"pad","pad":p,"name":…,"buttons":b,"axes":a,"hats":h}` when a pad is there (and again for each
 //!   when Limoniter asks with `pads`),
@@ -173,8 +177,8 @@ impl Pads {
     }
 }
 
-/// The real pads, through gilrs-core, which reads evdev on Linux, Windows.Gaming.Input on Windows (which has every
-/// HID controller as a "raw game controller", not only XInput ones) and IOKit on macOS.
+/// The real pads on Linux, the BSDs and macOS, through gilrs-core, which reads evdev and IOKit.
+#[cfg(not(windows))]
 mod real {
     use super::Raw;
 
@@ -292,6 +296,184 @@ mod real {
             }
             raws
         }
+    }
+}
+
+/// The real pads on Windows, through WinMM's joyGetPosEx: up to 16 pads, each with up to 32 buttons, six axes
+/// (X, Y, Z, R, U and V, in that order, those it has) and a hat (its point of view).
+#[cfg(windows)]
+mod real {
+    use super::Raw;
+
+    #[repr(C)]
+    struct JoyCaps {
+        mid: u16,
+        pid: u16,
+        name: [u16; 32],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        z_min: u32,
+        z_max: u32,
+        buttons: u32,
+        period_min: u32,
+        period_max: u32,
+        r_min: u32,
+        r_max: u32,
+        u_min: u32,
+        u_max: u32,
+        v_min: u32,
+        v_max: u32,
+        caps: u32,
+        max_axes: u32,
+        axes: u32,
+        max_buttons: u32,
+        reg_key: [u16; 32],
+        oem_vxd: [u16; 260],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JoyInfoEx {
+        size: u32,
+        flags: u32,
+        axes: [u32; 6],
+        buttons: u32,
+        button_number: u32,
+        pov: u32,
+        reserved1: u32,
+        reserved2: u32,
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn joyGetNumDevs() -> u32;
+        fn joyGetDevCapsW(id: usize, caps: *mut JoyCaps, size: u32) -> u32;
+        fn joyGetPosEx(id: u32, info: *mut JoyInfoEx) -> u32;
+    }
+
+    const RETURN_ALL: u32 = 0xFF;
+    const HAS_Z: u32 = 1;
+    const HAS_R: u32 = 2;
+    const HAS_U: u32 = 4;
+    const HAS_V: u32 = 8;
+    const HAS_POV: u32 = 16;
+    /// How often pads not plugged in are looked for: asking WinMM about an empty slot is slow.
+    const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A pad plugged in: which of the six axes it has, each's range, how many buttons, whether it has a hat, and
+    /// what it was doing when last read.
+    struct Pad {
+        axes: Vec<(usize, u32, u32)>,
+        buttons: usize,
+        hat: bool,
+        last: Option<JoyInfoEx>,
+    }
+
+    pub struct Reader {
+        pads: Vec<Option<Pad>>,
+        looked: Option<std::time::Instant>,
+    }
+
+    fn read(id: usize) -> Option<JoyInfoEx> {
+        let mut info = JoyInfoEx { size: std::mem::size_of::<JoyInfoEx>() as u32, flags: RETURN_ALL, ..JoyInfoEx::default() };
+        // SAFETY: info is a JOYINFOEX with its size set, as joyGetPosEx wants.
+        (unsafe { joyGetPosEx(id as u32, &mut info) } == 0).then_some(info)
+    }
+
+    /// The pad in a slot, if one's plugged in, and the Connected change saying so.
+    fn learn(id: usize) -> Option<(Pad, Raw)> {
+        read(id)?;
+        // SAFETY: an all-zero JOYCAPSW is valid, and joyGetDevCapsW is given its size.
+        let mut caps: JoyCaps = unsafe { std::mem::zeroed() };
+        if unsafe { joyGetDevCapsW(id, &mut caps, std::mem::size_of::<JoyCaps>() as u32) } != 0 {
+            return None;
+        }
+        let mut axes = vec![(0, caps.x_min, caps.x_max), (1, caps.y_min, caps.y_max)];
+        for (flag, n, min, max) in [(HAS_Z, 2, caps.z_min, caps.z_max), (HAS_R, 3, caps.r_min, caps.r_max), (HAS_U, 4, caps.u_min, caps.u_max), (HAS_V, 5, caps.v_min, caps.v_max)] {
+            if caps.caps & flag != 0 {
+                axes.push((n, min, max));
+            }
+        }
+        let end = caps.name.iter().position(|c| *c == 0).unwrap_or(caps.name.len());
+        let name = String::from_utf16_lossy(&caps.name[..end]).trim().to_string();
+        let (buttons, hat) = ((caps.buttons as usize).min(32), caps.caps & HAS_POV != 0);
+        let raw = Raw::Connected { pad: id, name, buttons, axes: axes.len(), hats: usize::from(hat) };
+        Some((Pad { axes, buttons, hat, last: None }, raw))
+    }
+
+    /// A hat's point of view (hundredths of a degree clockwise from up, 65535 for none) as x and y.
+    fn hat(pov: u32) -> (i8, i8) {
+        if pov > 36000 {
+            return (0, 0);
+        }
+        let angle = (pov as f64 / 100.0).to_radians();
+        let (x, y) = (angle.sin(), -angle.cos());
+        let way = |v: f64| if v > 0.38 { 1 } else if v < -0.38 { -1 } else { 0 };
+        (way(x), way(y))
+    }
+
+    impl Reader {
+        pub fn open() -> Result<Reader, String> {
+            // SAFETY: takes nothing.
+            let slots = (unsafe { joyGetNumDevs() } as usize).min(16);
+            Ok(Reader { pads: (0..slots).map(|_| None).collect(), looked: None })
+        }
+
+        pub fn poll(&mut self) -> Vec<Raw> {
+            let mut raws = Vec::new();
+            let look = self.looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY);
+            if look {
+                self.looked = Some(std::time::Instant::now());
+            }
+            for id in 0..self.pads.len() {
+                let Some(pad) = self.pads[id].as_mut() else {
+                    if look {
+                        if let Some((pad, raw)) = learn(id) {
+                            self.pads[id] = Some(pad);
+                            raws.push(raw);
+                        }
+                    }
+                    continue;
+                };
+                let Some(now) = read(id) else {
+                    self.pads[id] = None;
+                    raws.push(Raw::Gone { pad: id });
+                    continue;
+                };
+                for button in 0..pad.buttons {
+                    let down = now.buttons & (1 << button) != 0;
+                    if pad.last.as_ref().is_none_or(|last| (last.buttons & (1 << button) != 0) != down) {
+                        raws.push(Raw::Button { pad: id, button, down });
+                    }
+                }
+                for (axis, &(n, min, max)) in pad.axes.iter().enumerate() {
+                    if pad.last.as_ref().is_none_or(|last| last.axes[n] != now.axes[n]) {
+                        let span = f64::from(max.saturating_sub(min)).max(1.0);
+                        let value = ((f64::from(now.axes[n]) - f64::from(min)) / span * 2.0 - 1.0) as f32;
+                        raws.push(Raw::Axis { pad: id, axis, value });
+                    }
+                }
+                if pad.hat && pad.last.as_ref().is_none_or(|last| last.pov != now.pov) {
+                    let (x, y) = hat(now.pov);
+                    raws.push(Raw::Hat { pad: id, hat: 0, y: false, value: x });
+                    raws.push(Raw::Hat { pad: id, hat: 0, y: true, value: y });
+                }
+                pad.last = Some(now);
+            }
+            raws
+        }
+    }
+
+    #[test]
+    fn a_hats_point_of_view_is_a_way() {
+        assert_eq!(hat(65535), (0, 0));
+        assert_eq!(hat(0), (0, -1));
+        assert_eq!(hat(4500), (1, -1));
+        assert_eq!(hat(9000), (1, 0));
+        assert_eq!(hat(18000), (0, 1));
+        assert_eq!(hat(27000), (-1, 0));
     }
 }
 

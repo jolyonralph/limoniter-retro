@@ -20,10 +20,11 @@ it.
   load states, read and write memory, quit) and answers on stdout. The commands are listed at the top of
   `src/main.rs`. The core's log goes to stderr.
 - It plays the core's sound through the computer's sound device; with none, it carries on silently.
-- Since 0.1.3 it reads game controllers too (through gilrs-core: evdev on Linux, Windows.Gaming.Input on
-  Windows, so plain HID and DirectInput pads as well as XInput ones, and IOKit on macOS), and tells Limoniter of
-  every pad's buttons, sticks and hats by number, assuming nothing about their layout. `limoniter-retro
-  --pads-only` runs no core and only reads pads, for Limoniter's own built-in machines. With
+- Since 0.1.3 it reads game controllers too (through gilrs-core, which reads evdev on Linux and IOKit on macOS,
+  and on Windows through WinMM's joystick functions, which see plain HID and DirectInput pads as well as XInput
+  ones and, unlike Windows.Gaming.Input, keep reading while another program's window is in front), and tells
+  Limoniter of every pad's buttons, sticks and hats by number, assuming nothing about their layout.
+  `limoniter-retro --pads-only` runs no core and only reads pads, for Limoniter's own built-in machines. With
   `LIMONITER_RETRO_FAKE_PADS` set, no real pad is read, and the `fake_pad` command makes and moves pretend ones,
   for tests.
 
