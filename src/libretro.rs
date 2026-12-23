@@ -65,6 +65,7 @@ pub const ENV_GET_SYSTEM_DIRECTORY: c_uint = 9;
 pub const ENV_SET_PIXEL_FORMAT: c_uint = 10;
 pub const ENV_SET_INPUT_DESCRIPTORS: c_uint = 11;
 pub const ENV_SET_KEYBOARD_CALLBACK: c_uint = 12;
+pub const ENV_SET_DISK_CONTROL_INTERFACE: c_uint = 13;
 pub const ENV_GET_VARIABLE: c_uint = 15;
 pub const ENV_SET_VARIABLES: c_uint = 16;
 pub const ENV_GET_VARIABLE_UPDATE: c_uint = 17;
@@ -86,6 +87,8 @@ pub const ENV_GET_AUDIO_VIDEO_ENABLE: c_uint = 47;
 pub const ENV_GET_INPUT_BITMASKS: c_uint = 51;
 pub const ENV_GET_CORE_OPTIONS_VERSION: c_uint = 52;
 pub const ENV_SET_CORE_OPTIONS_DISPLAY: c_uint = 55;
+pub const ENV_GET_DISK_CONTROL_INTERFACE_VERSION: c_uint = 57;
+pub const ENV_SET_DISK_CONTROL_EXT_INTERFACE: c_uint = 58;
 
 pub type EnvironmentFn = unsafe extern "C" fn(cmd: c_uint, data: *mut c_void) -> bool;
 pub type VideoRefreshFn = unsafe extern "C" fn(data: *const c_void, width: c_uint, height: c_uint, pitch: usize);
@@ -197,4 +200,50 @@ pub struct MemoryDescriptor {
 pub struct MemoryMap {
     pub descriptors: *const MemoryDescriptor,
     pub num_descriptors: c_uint,
+}
+
+/// The disk control interface as SET_DISK_CONTROL_INTERFACE (13) gives it: how a frontend opens the drive, picks
+/// one of the core's list of disk images, and adds to the list.
+#[repr(C)]
+pub struct DiskControlBasic {
+    pub set_eject_state: Option<unsafe extern "C" fn(ejected: bool) -> bool>,
+    pub get_eject_state: Option<unsafe extern "C" fn() -> bool>,
+    pub get_image_index: Option<unsafe extern "C" fn() -> c_uint>,
+    pub set_image_index: Option<unsafe extern "C" fn(index: c_uint) -> bool>,
+    pub get_num_images: Option<unsafe extern "C" fn() -> c_uint>,
+    pub replace_image_index: Option<unsafe extern "C" fn(index: c_uint, info: *const GameInfo) -> bool>,
+    pub add_image_index: Option<unsafe extern "C" fn() -> bool>,
+}
+
+/// The extended interface, SET_DISK_CONTROL_EXT_INTERFACE (58): the same seven, then the image to start with and
+/// each image's path and label. Any of them may be missing (PUAE gives no set_initial_image), so each is optional.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DiskControl {
+    pub set_eject_state: Option<unsafe extern "C" fn(ejected: bool) -> bool>,
+    pub get_eject_state: Option<unsafe extern "C" fn() -> bool>,
+    pub get_image_index: Option<unsafe extern "C" fn() -> c_uint>,
+    pub set_image_index: Option<unsafe extern "C" fn(index: c_uint) -> bool>,
+    pub get_num_images: Option<unsafe extern "C" fn() -> c_uint>,
+    pub replace_image_index: Option<unsafe extern "C" fn(index: c_uint, info: *const GameInfo) -> bool>,
+    pub add_image_index: Option<unsafe extern "C" fn() -> bool>,
+    pub set_initial_image: Option<unsafe extern "C" fn(index: c_uint, path: *const c_char) -> bool>,
+    pub get_image_path: Option<unsafe extern "C" fn(index: c_uint, path: *mut c_char, len: usize) -> bool>,
+    pub get_image_label: Option<unsafe extern "C" fn(index: c_uint, label: *mut c_char, len: usize) -> bool>,
+}
+
+impl DiskControl {
+    /// The extended interface made from the basic one, with the three it lacks missing.
+    pub fn from_basic(basic: &DiskControlBasic) -> DiskControl {
+        DiskControl {
+            set_eject_state: basic.set_eject_state,
+            get_eject_state: basic.get_eject_state,
+            get_image_index: basic.get_image_index,
+            set_image_index: basic.set_image_index,
+            get_num_images: basic.get_num_images,
+            replace_image_index: basic.replace_image_index,
+            add_image_index: basic.add_image_index,
+            ..DiskControl::default()
+        }
+    }
 }

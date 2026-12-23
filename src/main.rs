@@ -25,6 +25,15 @@
 //!   and events: `geometry` when the picture's size changes, `message` for the core's messages, `shutdown`.
 //! - On stderr: the core's log, and the helper's own.
 //!
+//! Since 0.1.4 it changes disks, for cores that give libretro's disk control interface (PUAE, VICE, Hatari, Fuse
+//! and others, with a list of disks from an `.m3u`): `disks` (answered with `count`, `index`, `ejected`, `ext` and
+//! `images`, each with its `path` and `label` where the core gives them), `{"cmd":"eject","on":true}`,
+//! `{"cmd":"disk_index","index":n}` (with the drive open), `{"cmd":"insert_disk","index":n}` (opens the drive, picks
+//! the image and closes it again, as swapping a disk is), and `{"cmd":"add_disk","path":…,"insert":true}` (adds an
+//! image to the core's list, and puts it in if asked; answered with its `added` index). `--disk-index N` starts with
+//! image N of the game's list. The ready event says `"can_swap":true`, and it and the reply to load say
+//! `disk_control` (whether the core gave the interface).
+//!
 //! `limoniter-retro --pads-only` runs no core: it only reads game controllers, for Limoniter's own built-in
 //! machines. Its ready event says `"pads_only":true`, it takes `pads`, `fake_pad` and `quit`, and it sends the pad
 //! events from the start.
@@ -98,6 +107,9 @@ struct Shared {
     shutdown: bool,
     messages: Vec<String>,
     memory_map: Vec<MapPiece>,
+    /// The core's disk control interface, if it gave one, and whether it's the extended one.
+    disk_control: Option<lr::DiskControl>,
+    disk_ext: bool,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -298,6 +310,26 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
             true
         }
         lr::ENV_GET_INPUT_BITMASKS => true,
+        lr::ENV_GET_DISK_CONTROL_INTERFACE_VERSION => {
+            // Version 1: the extended interface, with labels and the image to start with, is understood.
+            if data.is_null() {
+                return false;
+            }
+            *(data as *mut c_uint) = 1;
+            true
+        }
+        lr::ENV_SET_DISK_CONTROL_INTERFACE => {
+            let Some(basic) = (data as *const lr::DiskControlBasic).as_ref() else { return false };
+            state.disk_control = Some(lr::DiskControl::from_basic(basic));
+            state.disk_ext = false;
+            true
+        }
+        lr::ENV_SET_DISK_CONTROL_EXT_INTERFACE => {
+            let Some(control) = (data as *const lr::DiskControl).as_ref() else { return false };
+            state.disk_control = Some(*control);
+            state.disk_ext = true;
+            true
+        }
         lr::ENV_GET_CORE_OPTIONS_VERSION => {
             // Version 0: the core gives its options the old way, as SET_VARIABLES, which is all this frontend reads.
             if data.is_null() {
@@ -556,10 +588,12 @@ struct Options {
     overrides: Vec<(String, String)>,
     silent: bool,
     pads_only: bool,
+    /// The image of the game's list of disks to start with.
+    disk_index: Option<u32>,
 }
 
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Options, String> {
-    let (mut core, mut frames, mut system, mut saves, mut game, mut overrides, mut silent, mut pads_only) = (None, None, None, None, None, Vec::new(), false, false);
+    let (mut core, mut frames, mut system, mut saves, mut game, mut overrides, mut silent, mut pads_only, mut disk_index) = (None, None, None, None, None, Vec::new(), false, false, None);
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("{argument} needs a value after it."));
         match argument.as_str() {
@@ -573,6 +607,7 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
                 let (key, value) = pair.split_once('=').ok_or("--option is given as KEY=VALUE.")?;
                 overrides.push((key.to_string(), value.to_string()));
             }
+            "--disk-index" => disk_index = Some(value()?.parse::<u32>().map_err(|_| "--disk-index is a number, counting from 0.".to_string())?),
             "--silent" => silent = true,
             "--pads-only" => pads_only = true,
             "--version" => {
@@ -580,19 +615,19 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                eprintln!("limoniter-retro --core CORE --frames FILE [--system DIR] [--saves DIR] [--game FILE] [--option KEY=VALUE]... [--silent]\nlimoniter-retro --pads-only\nRuns a libretro core with no window, for Limoniter, or only reads game controllers. It's controlled by JSON lines on stdin.");
+                eprintln!("limoniter-retro --core CORE --frames FILE [--system DIR] [--saves DIR] [--game FILE] [--option KEY=VALUE]... [--disk-index N] [--silent]\nlimoniter-retro --pads-only\nRuns a libretro core with no window, for Limoniter, or only reads game controllers. It's controlled by JSON lines on stdin.");
                 std::process::exit(0);
             }
             other => return Err(format!("{other} isn't something limoniter-retro understands.")),
         }
     }
     if pads_only {
-        return Ok(Options { core: PathBuf::new(), frames: PathBuf::new(), system: PathBuf::new(), saves: PathBuf::new(), game: None, overrides, silent, pads_only });
+        return Ok(Options { core: PathBuf::new(), frames: PathBuf::new(), system: PathBuf::new(), saves: PathBuf::new(), game: None, overrides, silent, pads_only, disk_index });
     }
     let core = core.ok_or("Which core to run is given with --core.")?;
     let frames = frames.ok_or("The frame file is given with --frames.")?;
     let beside = frames.parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(Options { system: system.unwrap_or_else(|| beside.clone()), saves: saves.unwrap_or(beside), core, frames, game, overrides, silent, pads_only })
+    Ok(Options { system: system.unwrap_or_else(|| beside.clone()), saves: saves.unwrap_or(beside), core, frames, game, overrides, silent, pads_only, disk_index })
 }
 
 /// Where the protocol's answers go: stdout, kept for them alone. On Unix-like systems whatever the core prints
@@ -622,6 +657,8 @@ struct Frontend {
     quit: bool,
     /// The game controllers, once Limoniter has asked for them.
     pads: Option<pads::Pads>,
+    /// The disk to put in once the machine has run a frame, for a core that can't be told before it starts.
+    initial_disk: Option<u32>,
 }
 
 impl Frontend {
@@ -682,7 +719,101 @@ impl Frontend {
         value["options"] = self.options();
         value["descriptors"] = Value::Array(descriptors);
         value["support_no_game"] = json!(support_no_game);
+        value["disk_control"] = json!(with(|state| state.disk_control.is_some()));
         value
+    }
+
+    /// The core's disk control interface, or why there's none.
+    fn disk_control(&self) -> Result<lr::DiskControl, String> {
+        with(|state| state.disk_control).ok_or_else(|| "The core can't change disks: it has no disk control interface.".to_string())
+    }
+
+    /// The core's disks: how many, which is in, whether the drive is open, and each one's path and label where the
+    /// core says them.
+    fn disks(&self) -> Result<Value, String> {
+        let control = self.disk_control()?;
+        let ext = with(|state| state.disk_ext);
+        // SAFETY: the core's own functions, as its disk control interface gave them, called with no lock held.
+        let count = control.get_num_images.map_or(0, |f| unsafe { f() });
+        let index = control.get_image_index.map_or(0, |f| unsafe { f() });
+        let ejected = control.get_eject_state.is_some_and(|f| unsafe { f() });
+        let read = |get: Option<unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool>, n: c_uint| -> Option<String> {
+            let get = get?;
+            let mut buffer = vec![0 as c_char; 4096];
+            // SAFETY: the buffer is as long as the core is told, and it writes a NUL-terminated string into it.
+            unsafe { get(n, buffer.as_mut_ptr(), buffer.len()) }.then(|| text(buffer.as_ptr()))
+        };
+        let images: Vec<Value> = (0..count).map(|n| json!({"path": read(control.get_image_path, n), "label": read(control.get_image_label, n)})).collect();
+        Ok(json!({"count": count, "index": index, "ejected": ejected, "ext": ext, "images": images}))
+    }
+
+    /// Opens or closes the drive.
+    fn eject(control: &lr::DiskControl, on: bool) -> Result<(), String> {
+        let set = control.set_eject_state.ok_or("The core can't open its drive.")?;
+        if !unsafe { set(on) } {
+            return Err(if on { "The core couldn't open its drive." } else { "The core couldn't close its drive." }.into());
+        }
+        Ok(())
+    }
+
+    /// Puts image `index` of the core's list in: the drive opened, the image picked, the drive closed.
+    fn insert_disk(&self, index: u32) -> Result<(), String> {
+        let control = self.disk_control()?;
+        let count = control.get_num_images.map_or(0, |f| unsafe { f() });
+        if index >= count {
+            return Err(format!("The core has {count} disks, so there's no disk {index} (they count from 0)."));
+        }
+        let was_open = control.get_eject_state.is_some_and(|f| unsafe { f() });
+        if !was_open {
+            Frontend::eject(&control, true)?;
+        }
+        let picked = control.set_image_index.is_some_and(|f| unsafe { f(index) });
+        // The drive's closed again whatever happened, so the machine isn't left with no disk.
+        let closed = Frontend::eject(&control, false);
+        if !picked {
+            return Err(format!("The core wouldn't put disk {index} in."));
+        }
+        closed
+    }
+
+    /// Adds an image to the end of the core's list, giving its index.
+    fn add_disk(&self, path: &str) -> Result<u32, String> {
+        let control = self.disk_control()?;
+        let (Some(add), Some(replace), Some(count)) = (control.add_image_index, control.replace_image_index, control.get_num_images) else {
+            return Err("The core can't add disks to its list.".into());
+        };
+        let c_path = CString::new(path).map_err(|_| "The file's name can't be handed to the core.".to_string())?;
+        if !unsafe { add() } {
+            return Err("The core's list of disks is full.".into());
+        }
+        let index = unsafe { count() }.saturating_sub(1);
+        // As RetroArch does, the core's given the path alone, and reads the image itself.
+        let info = lr::GameInfo { path: c_path.as_ptr(), data: std::ptr::null(), size: 0, meta: std::ptr::null() };
+        if !unsafe { replace(index, &info) } {
+            return Err(format!("The core couldn't take {path}."));
+        }
+        Ok(index)
+    }
+
+    /// Tells the core which image of the game's list to start with, before the game's loaded. A core that can't be
+    /// told has the disk put in once it's run a frame.
+    fn tell_initial_disk(&mut self, path: &CString) {
+        let Some(index) = self.initial_disk else { return };
+        let told = with(|state| state.disk_control).and_then(|c| c.set_initial_image).is_some_and(|f| unsafe { f(index, path.as_ptr()) });
+        if told {
+            self.initial_disk = None;
+        }
+    }
+
+    /// Puts the disk to start with in, for a core that couldn't be told before it started.
+    fn initial_disk_late(&mut self) {
+        let Some(index) = self.initial_disk.take() else { return };
+        let Ok(control) = self.disk_control() else { return };
+        if control.get_image_index.map_or(0, |f| unsafe { f() }) != index {
+            if let Err(error) = self.insert_disk(index) {
+                eprintln!("limoniter-retro: the disk to start with couldn't be put in: {error}");
+            }
+        }
     }
 
     fn take_av(&mut self) {
@@ -708,6 +839,7 @@ impl Frontend {
     fn load(&mut self, path: &Path) -> Result<(), String> {
         self.unload();
         let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "The file's name can't be handed to the core.".to_string())?;
+        self.tell_initial_disk(&c_path);
         self.game_data = if self.core.need_fullpath { None } else { Some(std::fs::read(path).map_err(|e| format!("{} couldn't be read: {e}", path.display()))?) };
         let info = lr::GameInfo {
             path: c_path.as_ptr(),
@@ -752,6 +884,7 @@ impl Frontend {
             unsafe { callback((1_000_000.0 / fps).round() as i64) };
         }
         unsafe { (self.core.run)() };
+        self.initial_disk_late();
         let (samples, messages, error, shutdown) = with(|state| (std::mem::take(&mut state.samples), std::mem::take(&mut state.messages), state.frame_error.take(), state.shutdown));
         self.audio.push(&samples);
         for message in messages {
@@ -926,6 +1059,32 @@ impl Frontend {
                 self.quit = true;
                 Ok(ok)
             }
+            "disks" => self.disks(),
+            "eject" => {
+                Frontend::eject(&self.disk_control()?, command["on"].as_bool().unwrap_or(true))?;
+                self.disks()
+            }
+            "disk_index" => {
+                let index = number("index")? as u32;
+                let control = self.disk_control()?;
+                if !control.set_image_index.is_some_and(|f| unsafe { f(index) }) {
+                    return Err(format!("The core wouldn't pick disk {index}."));
+                }
+                self.disks()
+            }
+            "insert_disk" => {
+                self.insert_disk(number("index")? as u32)?;
+                self.disks()
+            }
+            "add_disk" => {
+                let added = self.add_disk(string("path")?)?;
+                if command["insert"].as_bool() == Some(true) {
+                    self.insert_disk(added)?;
+                }
+                let mut value = self.disks()?;
+                value["added"] = json!(added);
+                Ok(value)
+            }
             "pads" | "fake_pad" => pads_command(&mut self.pads, command),
             other => Err(format!("\"{other}\" isn't a command limoniter-retro knows.")),
         }
@@ -1078,12 +1237,14 @@ fn main() {
         shutdown: false,
         messages: Vec::new(),
         memory_map: Vec::new(),
+        disk_control: None,
+        disk_ext: false,
     });
     let core = match Core::open(&options.core) {
         Ok(core) => core,
         Err(error) => fail(&mut out, error),
     };
-    let mut frontend = Frontend { audio: audio::Audio::open(44100.0, options.silent), core, out, loaded: false, game_data: None, paused: false, quit: false, pads: None };
+    let mut frontend = Frontend { audio: audio::Audio::open(44100.0, options.silent), core, out, loaded: false, game_data: None, paused: false, quit: false, pads: None, initial_disk: options.disk_index };
     let load_error = match &options.game {
         Some(game) => frontend.load(game).err(),
         None => {
@@ -1099,6 +1260,8 @@ fn main() {
     ready["version"] = json!(frontend.core.version);
     ready["extensions"] = json!(frontend.core.extensions);
     ready["need_fullpath"] = json!(frontend.core.need_fullpath);
+    // Since 0.1.4: disks can be changed while the machine runs (when the core lets them be).
+    ready["can_swap"] = json!(true);
     if let Some(error) = load_error {
         ready["error"] = json!(error);
     }
@@ -1198,5 +1361,8 @@ mod tests {
         assert_eq!(options.overrides, [("a".to_string(), "b".to_string())]);
         assert!(parse_arguments(["--frames", "f"].into_iter().map(String::from)).is_err());
         assert!(parse_arguments(["--core"].into_iter().map(String::from)).is_err());
+        let options = parse_arguments(["--core", "c.so", "--frames", "f", "--disk-index", "2"].into_iter().map(String::from)).unwrap();
+        assert_eq!(options.disk_index, Some(2));
+        assert!(parse_arguments(["--core", "c.so", "--frames", "f", "--disk-index", "two"].into_iter().map(String::from)).is_err());
     }
 }

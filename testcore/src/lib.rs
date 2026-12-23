@@ -14,6 +14,11 @@
 //! - Its state is all 64 KB of RAM.
 //! - It runs with no game too, and when given one, puts its first 16 bytes at RAM 0x100.
 //! - Its memory map has the RAM at addresses 0x10000 to 0x1FFFF.
+//! - It has a list of disks, as a disk-based machine's core does: the game, or each line of a game ending `.m3u`
+//!   (`FILE|LABEL`, lines starting `#` skipped). The core option `testcore_disks` says which disk control interface it
+//!   gives: `ext` (the extended one, asked for when the frontend says it knows version 1), `basic`, or `none`. RAM 32
+//!   is the disk in (its index), 33 is 1 while the drive's open, 34 the number of disks, 35 how many times a disk has
+//!   been picked, and 36 the disk the frontend said to start with (0xFF if none).
 //!
 //! Part of limoniter-retro, GPL-3.0-or-later. The libretro types are written from libretro.h's documented ABI
 //! (MIT-licensed).
@@ -86,6 +91,176 @@ struct Variable {
     value: *const c_char,
 }
 
+struct Disks {
+    images: Vec<(String, String)>,
+    index: u32,
+    ejected: bool,
+    picks: u8,
+    initial: Option<(u32, String)>,
+}
+
+static DISKS: Mutex<Disks> = Mutex::new(Disks { images: Vec::new(), index: 0, ejected: false, picks: 0, initial: None });
+
+fn disks() -> std::sync::MutexGuard<'static, Disks> {
+    DISKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+unsafe extern "C" fn set_eject_state(ejected: bool) -> bool {
+    disks().ejected = ejected;
+    true
+}
+
+unsafe extern "C" fn get_eject_state() -> bool {
+    disks().ejected
+}
+
+unsafe extern "C" fn get_image_index() -> c_uint {
+    disks().index
+}
+
+unsafe extern "C" fn set_image_index(index: c_uint) -> bool {
+    let mut disks = disks();
+    // As libretro asks, a disk is only picked with the drive open.
+    if !disks.ejected || index as usize >= disks.images.len() {
+        return false;
+    }
+    disks.index = index;
+    disks.picks = disks.picks.wrapping_add(1);
+    true
+}
+
+unsafe extern "C" fn get_num_images() -> c_uint {
+    disks().images.len() as c_uint
+}
+
+unsafe extern "C" fn replace_image_index(index: c_uint, info: *const GameInfo) -> bool {
+    let mut disks = disks();
+    let Some(image) = disks.images.get_mut(index as usize) else { return false };
+    match info.as_ref() {
+        Some(info) if !info.path.is_null() => {
+            let path = CStr::from_ptr(info.path).to_string_lossy().into_owned();
+            let label = path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+            *image = (path, label);
+        }
+        _ => *image = (String::new(), String::new()),
+    }
+    true
+}
+
+unsafe extern "C" fn add_image_index() -> bool {
+    disks().images.push((String::new(), String::new()));
+    true
+}
+
+unsafe extern "C" fn set_initial_image(index: c_uint, path: *const c_char) -> bool {
+    let path = if path.is_null() { String::new() } else { CStr::from_ptr(path).to_string_lossy().into_owned() };
+    disks().initial = Some((index, path));
+    true
+}
+
+unsafe fn copy_out(text: &str, out: *mut c_char, len: usize) -> bool {
+    if out.is_null() || len == 0 || text.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(len - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out, n);
+    *out.add(n) = 0;
+    true
+}
+
+unsafe extern "C" fn get_image_path(index: c_uint, out: *mut c_char, len: usize) -> bool {
+    let disks = disks();
+    disks.images.get(index as usize).is_some_and(|(path, _)| copy_out(path, out, len))
+}
+
+unsafe extern "C" fn get_image_label(index: c_uint, out: *mut c_char, len: usize) -> bool {
+    let disks = disks();
+    disks.images.get(index as usize).is_some_and(|(_, label)| copy_out(label, out, len))
+}
+
+type SetEject = unsafe extern "C" fn(bool) -> bool;
+type GetEject = unsafe extern "C" fn() -> bool;
+type GetIndex = unsafe extern "C" fn() -> c_uint;
+type SetIndex = unsafe extern "C" fn(c_uint) -> bool;
+type Replace = unsafe extern "C" fn(c_uint, *const GameInfo) -> bool;
+type SetInitial = unsafe extern "C" fn(c_uint, *const c_char) -> bool;
+type GetText = unsafe extern "C" fn(c_uint, *mut c_char, usize) -> bool;
+
+/// libretro.h's retro_disk_control_ext_callback; the basic one is its first seven members.
+#[repr(C)]
+struct DiskControl {
+    set_eject_state: SetEject,
+    get_eject_state: GetEject,
+    get_image_index: GetIndex,
+    set_image_index: SetIndex,
+    get_num_images: GetIndex,
+    replace_image_index: Replace,
+    add_image_index: GetEject,
+    set_initial_image: SetInitial,
+    get_image_path: GetText,
+    get_image_label: GetText,
+}
+
+static DISK_CONTROL: DiskControl = DiskControl {
+    set_eject_state,
+    get_eject_state,
+    get_image_index,
+    set_image_index,
+    get_num_images,
+    replace_image_index,
+    add_image_index,
+    set_initial_image,
+    get_image_path,
+    get_image_label,
+};
+
+/// The disk control interface asked for by the option `testcore_disks`, given to the frontend.
+unsafe fn give_disk_control(environment: Environment) {
+    let mut variable = Variable { key: c"testcore_disks".as_ptr(), value: std::ptr::null() };
+    let kind = if environment(15, &mut variable as *mut Variable as *mut c_void) && !variable.value.is_null() { CStr::from_ptr(variable.value).to_bytes().to_vec() } else { b"ext".to_vec() };
+    let control = &DISK_CONTROL as *const DiskControl as *mut c_void;
+    let mut version: c_uint = 0;
+    match kind.as_slice() {
+        b"none" => {}
+        b"ext" if environment(57, &mut version as *mut c_uint as *mut c_void) && version >= 1 => {
+            environment(58, control);
+        }
+        _ => {
+            environment(13, control);
+        }
+    }
+}
+
+/// The game's disks: the lines of an .m3u, or the game itself.
+fn disk_list(path: &str) -> Vec<(String, String)> {
+    let base = path.rsplit_once(['/', '\\']).map_or("", |(base, _)| base);
+    if path.to_ascii_lowercase().ends_with(".m3u") {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        return text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let (file, label) = line.split_once('|').unwrap_or((line, ""));
+                let file = if file.starts_with('/') || base.is_empty() { file.to_string() } else { format!("{base}/{file}") };
+                (file, label.to_string())
+            })
+            .collect();
+    }
+    vec![(path.to_string(), String::new())]
+}
+
+/// The disks as the RAM shows them.
+fn show_disks(ram: &mut [u8]) {
+    let disks = disks();
+    ram[32] = disks.index as u8;
+    ram[33] = u8::from(disks.ejected);
+    ram[34] = disks.images.len() as u8;
+    ram[35] = disks.picks;
+    ram[36] = disks.initial.as_ref().map_or(0xFF, |(index, _)| *index as u8);
+}
+
 struct Core {
     environment: Option<Environment>,
     video: Option<VideoRefresh>,
@@ -124,6 +299,7 @@ pub unsafe extern "C" fn retro_set_environment(environment: Environment) {
     environment(18, &mut no_game as *mut bool as *mut c_void);
     let variables = [
         Variable { key: c"testcore_format".as_ptr(), value: c"Pixel format; xrgb8888|rgb565|0rgb1555".as_ptr() },
+        Variable { key: c"testcore_disks".as_ptr(), value: c"Disk control; ext|basic|none".as_ptr() },
         Variable { key: std::ptr::null(), value: std::ptr::null() },
     ];
     environment(16, variables.as_ptr() as *mut c_void);
@@ -175,6 +351,7 @@ pub unsafe extern "C" fn retro_init() {
         environment(12, &mut holder as *mut Option<KeyboardEvent> as *mut c_void);
         let mut time = FrameTime { callback: Some(frame_time), reference: 20_000 };
         environment(21, &mut time as *mut FrameTime as *mut c_void);
+        give_disk_control(environment);
     }
 }
 
@@ -222,6 +399,15 @@ pub unsafe extern "C" fn retro_load_game(game: *const GameInfo) -> bool {
     let descriptors = [MemoryDescriptor { flags: 0, ptr: ram as *mut c_void, offset: 0, start: 0x10000, select: 0, disconnect: 0, len: RAM, addrspace: std::ptr::null() }];
     let map = MemoryMap { descriptors: descriptors.as_ptr(), num_descriptors: 1 };
     environment(36, &map as *const MemoryMap as *mut c_void);
+    if let Some(game) = game.as_ref().filter(|game| !game.path.is_null()) {
+        let mut disks = disks();
+        disks.images = disk_list(&CStr::from_ptr(game.path).to_string_lossy());
+        // The disk the frontend said to start with, if it's the list's and its path is the game's, as libretro says.
+        disks.index = match &disks.initial {
+            Some((index, path)) if (*index as usize) < disks.images.len() && *path == CStr::from_ptr(game.path).to_string_lossy() => *index,
+            _ => 0,
+        };
+    }
     let mut core = core();
     core.format = format;
     if let Some(game) = game.as_ref() {
@@ -281,6 +467,7 @@ pub unsafe extern "C" fn retro_run() {
         core.ram[..8].copy_from_slice(&frame.to_le_bytes());
         core.ram[10..12].copy_from_slice(&buttons.to_le_bytes());
         core.ram[14] = core.ram[14].wrapping_add(1);
+        show_disks(&mut core.ram);
         let x = i32::from_le_bytes(core.ram[16..20].try_into().unwrap()) + i32::from(mouse_x);
         let y = i32::from_le_bytes(core.ram[20..24].try_into().unwrap()) + i32::from(mouse_y);
         core.ram[16..20].copy_from_slice(&x.to_le_bytes());

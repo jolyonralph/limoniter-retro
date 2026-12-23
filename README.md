@@ -11,7 +11,7 @@ it.
 
 ## How it works
 
-`limoniter-retro --core CORE --frames FILE [--system DIR] [--saves DIR] [--game FILE] [--option KEY=VALUE]... [--silent]`
+`limoniter-retro --core CORE --frames FILE [--system DIR] [--saves DIR] [--game FILE] [--option KEY=VALUE]... [--disk-index N] [--silent]`
 
 - It loads the core, and the game if one is given.
 - Each frame goes, as RGBA, into FILE, a memory-mapped file with a small header and two buffers, so a frame is
@@ -19,6 +19,10 @@ it.
 - It's controlled by JSON lines on stdin (load, reset, pause, joypads, keys, the mouse, core options, save and
   load states, read and write memory, quit) and answers on stdout. The commands are listed at the top of
   `src/main.rs`. The core's log goes to stderr.
+- Since 0.1.4 it changes disks while the machine runs, through libretro's disk control interface (the basic one
+  and the extended one, with labels and the disk to start with), for cores that have one: PUAE, VICE, Hatari, Fuse
+  and others given a list of disks in an `.m3u`. Limoniter asks for the list, puts another disk in, or adds one;
+  `--disk-index N` starts on disk N of the list. Its ready message says `"can_swap":true`.
 - It plays the core's sound through the computer's sound device; with none, it carries on silently.
 - Since 0.1.3 it reads game controllers too (through gilrs-core, which reads evdev on Linux and IOKit on macOS,
   and on Windows through WinMM's joystick functions, which see plain HID and DirectInput pads as well as XInput

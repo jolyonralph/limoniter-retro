@@ -326,3 +326,102 @@ fn a_core_running_reads_pads_once_asked() {
     helper.ask(json!({"cmd": "quit"}));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Three disks in an .m3u, as a disk set is given to a core, with a label on each.
+fn three_disks(dir: &Path) -> PathBuf {
+    for n in 1..=3 {
+        std::fs::write(dir.join(format!("disk{n}.adf")), [n as u8; 16]).unwrap();
+    }
+    let list = dir.join("set.m3u");
+    std::fs::write(&list, "# a set\ndisk1.adf|Disk 1 of 3\ndisk2.adf|Disk 2 of 3\ndisk3.adf|Disk 3 of 3\n").unwrap();
+    list
+}
+
+#[test]
+fn disks_are_listed_swapped_and_added_through_the_extended_interface() {
+    let dir = scratch("disks");
+    let list = three_disks(&dir);
+    let mut helper = Helper::start(&dir, &["--game", list.to_str().unwrap()]);
+    let ready = helper.next();
+    assert_eq!(ready["can_swap"], true, "{ready}");
+    assert_eq!(ready["disk_control"], true);
+    let disks = helper.ask(json!({"cmd": "disks"}));
+    assert_eq!((disks["count"].as_u64(), disks["index"].as_u64(), disks["ejected"].as_bool(), disks["ext"].as_bool()), (Some(3), Some(0), Some(false), Some(true)), "{disks}");
+    assert_eq!(disks["images"][1]["label"], "Disk 2 of 3");
+    assert!(disks["images"][2]["path"].as_str().unwrap().ends_with("disk3.adf"));
+    assert_eq!(helper.ram(36, 1), [0xFF], "nothing was said about which disk to start with");
+
+    // Disk 3 in: the drive opened, the disk picked and the drive closed, as the core sees it.
+    let swapped = helper.ask(json!({"cmd": "insert_disk", "index": 2}));
+    assert_eq!((swapped["index"].as_u64(), swapped["ejected"].as_bool()), (Some(2), Some(false)), "{swapped}");
+    helper.wait_frames(2);
+    assert_eq!(helper.ram(32, 4), [2, 0, 3, 1], "disk 3 in, drive shut, three disks, one pick");
+    // One that isn't there is refused, and the disk in stays.
+    let refused = helper.ask(json!({"cmd": "insert_disk", "index": 7}));
+    assert_eq!(refused["ok"], false);
+    assert!(refused["error"].as_str().unwrap().contains("3 disks"), "{refused}");
+
+    // The drive by hand: open, pick, shut.
+    assert_eq!(helper.ask(json!({"cmd": "eject", "on": true}))["ejected"], true);
+    assert_eq!(helper.ask(json!({"cmd": "disk_index", "index": 1}))["index"], 1);
+    assert_eq!(helper.ask(json!({"cmd": "eject", "on": false}))["ejected"], false);
+
+    // A fourth disk added to the list, and put in.
+    let extra = dir.join("extra.adf");
+    std::fs::write(&extra, [9u8; 16]).unwrap();
+    let added = helper.ask(json!({"cmd": "add_disk", "path": extra.to_str().unwrap(), "insert": true}));
+    assert_eq!((added["added"].as_u64(), added["count"].as_u64(), added["index"].as_u64()), (Some(3), Some(4), Some(3)), "{added}");
+    assert_eq!(added["images"][3]["label"], "extra.adf");
+    helper.wait_frames(2);
+    assert_eq!(helper.ram(32, 3), [3, 0, 4]);
+    helper.ask(json!({"cmd": "quit"}));
+    helper.child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_disk_to_start_with_is_told_to_the_core_before_it_loads() {
+    let dir = scratch("initial");
+    let list = three_disks(&dir);
+    let mut helper = Helper::start(&dir, &["--game", list.to_str().unwrap(), "--disk-index", "1"]);
+    helper.next();
+    assert_eq!(helper.ask(json!({"cmd": "disks"}))["index"], 1);
+    helper.wait_frames(2);
+    assert_eq!(helper.ram(35, 2), [0, 1], "told before loading, so no swap was needed");
+    helper.ask(json!({"cmd": "quit"}));
+    helper.child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_core_with_the_basic_interface_swaps_and_starts_on_the_disk_asked_late() {
+    let dir = scratch("basic");
+    let list = three_disks(&dir);
+    let mut helper = Helper::start(&dir, &["--game", list.to_str().unwrap(), "--option", "testcore_disks=basic", "--disk-index", "2"]);
+    helper.next();
+    helper.wait_frames(3);
+    // The basic interface can't be told before loading: the disk's put in once a frame has run.
+    let disks = helper.ask(json!({"cmd": "disks"}));
+    assert_eq!((disks["index"].as_u64(), disks["ext"].as_bool()), (Some(2), Some(false)), "{disks}");
+    assert_eq!(disks["images"][0]["label"], Value::Null, "the basic interface has no labels");
+    assert_eq!(helper.ram(36, 1), [0xFF]);
+    assert_eq!(helper.ask(json!({"cmd": "insert_disk", "index": 0}))["index"], 0);
+    helper.ask(json!({"cmd": "quit"}));
+    helper.child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_core_with_no_disk_control_says_so() {
+    let dir = scratch("nodisks");
+    let list = three_disks(&dir);
+    let mut helper = Helper::start(&dir, &["--game", list.to_str().unwrap(), "--option", "testcore_disks=none"]);
+    let ready = helper.next();
+    assert_eq!((ready["can_swap"].as_bool(), ready["disk_control"].as_bool()), (Some(true), Some(false)), "{ready}");
+    let reply = helper.ask(json!({"cmd": "insert_disk", "index": 1}));
+    assert_eq!(reply["ok"], false);
+    assert!(reply["error"].as_str().unwrap().contains("disk control"), "{reply}");
+    helper.ask(json!({"cmd": "quit"}));
+    helper.child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
